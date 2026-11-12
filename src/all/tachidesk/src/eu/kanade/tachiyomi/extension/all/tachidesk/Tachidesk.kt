@@ -14,13 +14,16 @@ import com.apollographql.apollo.ApolloClient
 import com.apollographql.apollo.api.Optional
 import com.apollographql.apollo.network.okHttpClient
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.FetchMangaAndChaptersMutation
+import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.FetchSourceMangaMutation
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.GetCategoriesQuery
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.GetChapterIdQuery
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.GetMangaAndChaptersDataQuery
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.GetPagesMutation
+import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.GetSourcesQuery
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.SearchMangaQuery
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.fragment.ChapterFragment
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.fragment.MangaFragment
+import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.type.FetchSourceMangaType
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.type.IntFilterInput
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.type.MangaFilterInput
 import eu.kanade.tachiyomi.extension.all.tachidesk.apollo.type.MangaStatus
@@ -38,6 +41,7 @@ import keiyoushi.source.model.SChapter
 import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.MarkdownDescription
+import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getIntOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -362,6 +366,11 @@ class Tachidesk(
         val categoryList: List<FilterListData.CategoryItem>,
     ) : Filter.Select<String>("Category", categoryList.map { it.name }.toTypedArray())
 
+    // First entry is the server library; the rest are sources installed on the server.
+    class ServerSourceSelect(
+        val sources: List<FilterListData.SourceItem>,
+    ) : Filter.Select<String>("Search in", (listOf("Library") + sources.map { it.name }).toTypedArray())
+
     class ResultsPerPageSelect(options: List<Int>) : Filter.Select<Int>("Results per page", options.toTypedArray())
 
     class SortBy(options: List<String>) :
@@ -398,9 +407,14 @@ class Tachidesk(
     @Serializable
     class FilterListData(
         val categories: List<CategoryItem>,
+        // No default, so filter data cached before this field existed fails to parse and is fetched again.
+        val sources: List<SourceItem>,
     ) {
         @Serializable
         class CategoryItem(val name: String, val id: Int, val isDefault: Boolean = id == 0)
+
+        @Serializable
+        class SourceItem(val name: String, val id: Long)
     }
 
     override suspend fun fetchFilterData(): JsonElement {
@@ -414,11 +428,22 @@ class Tachidesk(
             .nodes
             .map { it.categoryFragment }
 
+        val sourceList = apolloClient
+            .query(
+                GetSourcesQuery(),
+            ).execute()
+            .dataAssertNoErrors
+            .sources
+            .nodes
+
         return json.encodeToJsonElement(
             FilterListData(
                 listOf(allCategory) + categoryList.map {
                     FilterListData.CategoryItem(it.name, it.id)
                 },
+                sourceList
+                    .map { FilterListData.SourceItem(it.displayName, it.id) }
+                    .sortedBy { it.name.lowercase() },
             ),
         )
     }
@@ -430,6 +455,9 @@ class Tachidesk(
             Filter.Header("Press reset to refresh tag list and attempt to fetch categories."),
             Filter.Header("Tag list shows only the tags of currently displayed manga."),
             Filter.Header("\"All\" shows all manga regardless of category."),
+            ServerSourceSelect(data?.sources.orEmpty()),
+            Filter.Header("Pick a server source to find series that aren't in your library (other filters are ignored)."),
+            Filter.Separator(),
             CategorySelect(data?.categories.orEmpty().ifEmpty { listOf(allCategory) }),
             Filter.Separator(),
             TagFilterModeGroup(
@@ -456,7 +484,26 @@ class Tachidesk(
             .filter { tag -> tag.trim() != "" }
     }
 
+    private suspend fun fetchServerSourceManga(sourceId: Long, page: Int, query: String): MangasPage {
+        val response = apolloClient
+            .mutation(
+                FetchSourceMangaMutation(
+                    sourceId,
+                    if (query.isEmpty()) FetchSourceMangaType.POPULAR else FetchSourceMangaType.SEARCH,
+                    page,
+                    Optional.present(query),
+                ),
+            )
+            .execute()
+        val result = response.dataAssertNoErrors.fetchSourceManga!!
+        return MangasPage(result.mangas.map { it.mangaFragment.toSManga() }, result.hasNextPage)
+    }
+
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        filters.firstInstanceOrNull<ServerSourceSelect>()?.takeIf { it.state > 0 }?.let {
+            return fetchServerSourceManga(it.sources[it.state - 1].id, page, query)
+        }
+
         // Embed search query and scope into URL params for processing in searchMangaParse
         var currentCategory: FilterListData.CategoryItem? = null
         var resultsPerPage = defaultResultsPerPage
