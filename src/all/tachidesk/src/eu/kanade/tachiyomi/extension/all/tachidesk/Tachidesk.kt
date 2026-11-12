@@ -452,7 +452,7 @@ class Tachidesk(
         val data = data?.parseAs<FilterListData>(json)
 
         return FilterList(
-            Filter.Header("Press reset to refresh tag list and attempt to fetch categories."),
+            Filter.Header("Press reset to refresh tag list and attempt to fetch categories and server sources."),
             Filter.Header("Tag list shows only the tags of currently displayed manga."),
             Filter.Header("\"All\" shows all manga regardless of category."),
             ServerSourceSelect(data?.sources.orEmpty()),
